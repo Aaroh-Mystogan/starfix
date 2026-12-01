@@ -119,16 +119,6 @@ Each script prints how to run it at the top. They need Node.js; `exp_detector.js
 
 Results are saved in `experiments/results/`.
 
-## Put it online
-
-Upload the **site** folder (only that folder) to any static host:
-
-- **Netlify:** drag the `site` folder onto app.netlify.com/drop.
-- **GitHub Pages:** push the repository, then Settings → Pages → deploy from the branch, folder `/site`.
-- **Vercel / Cloudflare Pages:** set the output directory to `site`.
-
-Visitors just open the link. The browser downloads the page and the two model files (about 520 KB) and does all the work on the visitor's device. Anything a browser downloads can be saved by the visitor, including the model files.
-
 ## Limits
 
 - Needs the capture time and its UTC offset for longitude.

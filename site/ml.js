@@ -66,7 +66,7 @@ function accuracyFeatures(f) {
     Math.log(Math.max(0.3, f.formalLatKm)), Math.log(Math.max(0.3, f.formalLonKm)),
     f.nUsed, Math.log(Math.max(0.05, f.rmsArcmin)), f.fovDeg,
     f.nh, f.nv, f.hSpan, f.hoffSigDeg, Math.abs(f.hoffDeg),
-    f.lowStarFrac, f.camAlt, Math.abs(f.lat), Math.log(Math.max(1, f.timeSigmaSec)),
+    f.lowStarFrac, f.camAlt, Math.abs(f.lat), Math.log(Math.max(1, f.timeSigmaSec)), f.roughDeg || 0, f.gravity || 0, f.gravityOnly || 0,
     ...HORIZON_TYPES.map(h => f.horizonType === h ? 1 : 0)
   ];
 }

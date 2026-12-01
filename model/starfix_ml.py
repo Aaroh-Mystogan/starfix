@@ -117,7 +117,7 @@ def accuracy_features(f: dict) -> list[float]:
         math.log(max(0.3, f["formalLatKm"])), math.log(max(0.3, f["formalLonKm"])),
         f["nUsed"], math.log(max(0.05, f["rmsArcmin"])), f["fovDeg"],
         f["nh"], f["nv"], f["hSpan"], f["hoffSigDeg"], abs(f["hoffDeg"]),
-        f["lowStarFrac"], f["camAlt"], abs(f["lat"]), math.log(max(1.0, f["timeSigmaSec"])),
+        f["lowStarFrac"], f["camAlt"], abs(f["lat"]), math.log(max(1.0, f["timeSigmaSec"])), float(f.get("roughDeg", 0) or 0), float(f.get("gravity", 0) or 0), float(f.get("gravityOnly", 0) or 0),
         *ht,
     ]
 

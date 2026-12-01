@@ -29,7 +29,7 @@ from starfix_ml import accuracy_features, gbt_predict
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FEATURE_NAMES = ["log formal N-S km", "log formal E-W km", "stars used", "log fit error", "field of view",
                  "horizon points", "vertical edges", "horizon span", "terrain sigma", "|terrain height|",
-                 "low-star share", "camera altitude", "|latitude|", "log clock sigma",
+                 "low-star share", "camera altitude", "|latitude|", "log clock sigma", "horizon roughness", "phone gravity", "gravity only",
                  "sea", "flat", "hills", "mountains", "trees", "buildings"]
 EULER = 0.635  # E[log|Z|] = log(sigma) - 0.635 for a normal error Z
 OFFSET = 0.3   # km, keeps log() finite for tiny errors

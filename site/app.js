@@ -8,7 +8,8 @@
 
   const ML = window.StarfixML, MODELS = { detector: null, accuracy: null };
   const loadModel = (name, file) => fetch("models/" + file).then(r => r.ok ? r.json() : null).then(m => { MODELS[name] = m; }).catch(() => {});
-  const modelsReady = Promise.all([loadModel("detector", "star_detector.json"), loadModel("accuracy", "accuracy_model.json")]);
+  const modelsReady = Promise.all([loadModel("detector", "star_detector.json"), loadModel("accuracy", "accuracy_model.json"), loadModel("stars", "stars_extra.json")])
+    .then(() => { if (MODELS.stars && MODELS.stars.stars) S.addStars(MODELS.stars.stars); });
 
   const st = {
     file: null, meta: {}, W: 0, H: 0, work: null, gray: null, dets: [],
@@ -19,8 +20,28 @@
   };
 
   // ---------------- EXIF ----------------
+  // HEIC (iPhone originals): ISO base-media container; the EXIF block is the item of type "Exif"
+  function heicExifOffset(v) {
+    const box = (p, end, want) => { while (p + 8 <= end) { let size = v.getUint32(p), hdr = 8; const t = String.fromCharCode(v.getUint8(p + 4), v.getUint8(p + 5), v.getUint8(p + 6), v.getUint8(p + 7)); if (size === 1) { size = Number(v.getBigUint64(p + 8)); hdr = 16; } else if (size === 0) size = end - p; if (size < hdr) return null; if (t === want) return [p + hdr, p + size]; p += size; } return null; };
+    const meta = box(0, v.byteLength, "meta"); if (!meta) return null;
+    const ms = meta[0] + 4, me = meta[1], iinf = box(ms, me, "iinf"), iloc = box(ms, me, "iloc"); if (!iinf || !iloc) return null;
+    let p = iinf[0]; const iv = v.getUint8(p); p += 4; p += iv === 0 ? 2 : 4;
+    let exifId = null;
+    while (p + 8 <= iinf[1]) { const size = v.getUint32(p), t = String.fromCharCode(v.getUint8(p + 4), v.getUint8(p + 5), v.getUint8(p + 6), v.getUint8(p + 7));
+      if (t === "infe") { const ev = v.getUint8(p + 8); if (ev >= 2) { let q = p + 12; const id = ev === 2 ? v.getUint16(q) : v.getUint32(q); q += ev === 2 ? 4 : 6; if (String.fromCharCode(v.getUint8(q), v.getUint8(q + 1), v.getUint8(q + 2), v.getUint8(q + 3)) === "Exif") exifId = id; } }
+      if (size < 8) break; p += size; }
+    if (exifId == null) return null;
+    p = iloc[0]; const lv = v.getUint8(p); p += 4; const a = v.getUint8(p), b = v.getUint8(p + 1); p += 2;
+    const offSz = a >> 4, lenSz = a & 15, baseSz = b >> 4, idxSz = lv === 1 || lv === 2 ? b & 15 : 0;
+    const rd = sz => { let x = 0; for (let i = 0; i < sz; i++) x = x * 256 + v.getUint8(p + i); p += sz; return x; };
+    const n = rd(lv < 2 ? 2 : 4);
+    for (let i = 0; i < n; i++) { const id = rd(lv < 2 ? 2 : 4); if (lv === 1 || lv === 2) rd(2); rd(2); const base = rd(baseSz), ne = rd(2);
+      for (let k = 0; k < ne; k++) { if (idxSz) rd(idxSz); const eo = rd(offSz); rd(lenSz); if (id === exifId && k === 0) { const start = base + eo; return start + 4 + v.getUint32(start); } } }
+    return null;
+  }
   function readExif(buf) {
     const v = new DataView(buf), out = {};
+    if (v.byteLength >= 12 && v.getUint32(4) === 0x66747970) { const t = heicExifOffset(v); if (t != null) parseTiff(v, t, out); return out; }   // "ftyp": HEIC
     if (v.byteLength < 4 || v.getUint16(0) !== 0xFFD8) return out;
     let off = 2;
     while (off + 4 < v.byteLength) {
@@ -51,15 +72,29 @@
     function ifd(start, map) {
       if (start < t || start + 2 > v.byteLength) return;
       const n = u16(start);
-      for (let i = 0; i < n; i++) { const e = start + 2 + i * 12; if (e + 12 > v.byteLength) break; const f = map[u16(e)]; if (f) { try { f(val(e)); } catch (_) {} } }
+      for (let i = 0; i < n; i++) { const e = start + 2 + i * 12; if (e + 12 > v.byteLength) break; const f = map[u16(e)]; if (f) { try { f(val(e), e); } catch (_) {} } }
+    }
+    // Apple MakerNote: "Apple iOS" header, big-endian IFD at +14, offsets from the MakerNote start.
+    // Tag 0x0008 (AccelerationVector) is the phone's gravity reading at the moment of capture.
+    function apple(mn) {
+      if (mn + 16 > v.byteLength || String.fromCharCode(...[0, 1, 2, 3, 4].map(i => v.getUint8(mn + i))) !== "Apple") return;
+      const n = v.getUint16(mn + 14);
+      for (let i = 0; i < n; i++) {
+        const e = mn + 16 + i * 12; if (e + 12 > v.byteLength) break;
+        if (v.getUint16(e) === 0x0008 && v.getUint16(e + 2) === 10 && v.getUint32(e + 4) === 3) {
+          const p = mn + v.getUint32(e + 8), r = k => { const d = v.getInt32(p + 8 * k + 4); return d ? v.getInt32(p + 8 * k) / d : 0; };
+          out.accel = [r(0), r(1), r(2)];
+        }
+      }
     }
     const exif = {
       0x9003: x => out.dateOriginal = x, 0x9011: x => out.offset = x, 0x9291: x => out.subsec = x,
-      0x829A: x => out.exposure = x, 0x920A: x => out.focal = x, 0xA405: x => out.f35 = x, 0xA434: x => out.lens = x
+      0x829A: x => out.exposure = x, 0x920A: x => out.focal = x, 0xA405: x => out.f35 = x, 0xA434: x => out.lens = x,
+      0x927C: (x, e) => apple(t + u32(e + 8))
     };
     const gps = {};
     const gpsT = { 1: x => gps.latRef = x, 2: x => gps.lat = x, 3: x => gps.lonRef = x, 4: x => gps.lon = x };
-    ifd(t + u32(t + 4), { 0x010F: x => out.make = x, 0x0110: x => out.model = x, 0x0132: x => out.date = x, 0x8769: x => ifd(t + x, exif), 0x8825: x => ifd(t + x, gpsT) });
+    ifd(t + u32(t + 4), { 0x010F: x => out.make = x, 0x0110: x => out.model = x, 0x0112: x => out.orientation = x, 0x0132: x => out.date = x, 0x8769: x => ifd(t + x, exif), 0x8825: x => ifd(t + x, gpsT) });
     if (Array.isArray(gps.lat) && Array.isArray(gps.lon)) {
       const dms = a => a[0] + a[1] / 60 + a[2] / 3600;
       let lat = dms(gps.lat), lon = dms(gps.lon);
@@ -95,6 +130,7 @@
         if (st.meta.subsec) ms += Number("0." + String(st.meta.subsec).replace(/\D/g, "")) * 1000 || 0;
         if (st.meta.exposure) ms += st.meta.exposure * 500; // middle of the exposure
       }
+      if (st.captureMs && Math.abs(st.captureMs - ms) < 1000) ms = st.captureMs;   // keep the camera tab's milliseconds
       w.utc = new Date(ms); w.jd = S.jdFromDate(w.utc);
     }
     return w;
@@ -109,6 +145,14 @@
     $("acc").value = o ? "2" : "30";
     return true;
   }
+  function prefillFromCapture(c) {
+    const off = -new Date(c.utcMs).getTimezoneOffset() / 60, loc = new Date(c.utcMs + off * 3600e3);
+    $("d").value = loc.toISOString().slice(0, 10); $("t").value = loc.toISOString().slice(11, 19);
+    if (!offs.includes(off)) tzSel.append(new Option(offLabel(off), String(off)));
+    tzSel.value = String(off); $("acc").value = "2";
+    st.timeFromExif = null; st.captureMs = c.utcMs;
+    return true;
+  }
   const syncGo = () => { $("go").disabled = !(st.file && $("d").value) || st.busy; };
   ["d", "t", "tz", "acc"].forEach(id => $(id).addEventListener("input", () => { syncGo(); if (st.when) scheduleSolve(); }));
   $("htype").addEventListener("input", () => { $("hgtField").hidden = $("htype").value !== "sea"; scheduleSolve(); });
@@ -116,23 +160,30 @@
 
   // ---------------- photo loading ----------------
   const fileIn = $("file"), drop = $("drop");
-  async function loadPhoto(file) {
+  async function loadPhoto(file, capture) {
     if (!file || st.busy) return;
-    if (!/^image\/(jpeg|png|webp|gif)$/.test(file.type)) { setStatus("That file type isn't supported. For iPhone HEIC photos, export or share as JPEG first.", "err"); return; }
+    const heic = /heic|heif/i.test(file.type) || /\.(heic|heif)$/i.test(file.name || "");
+    if (!heic && !/^image\/(jpeg|png|webp|gif)$/.test(file.type)) { setStatus("That file type isn't supported. Use the original JPEG or HEIC from your phone.", "err"); return; }
     st.busy = true; syncGo();
     setStatus("Measuring every point of light…", "busy");
     try {
       let meta = {};
-      try { if (file.type === "image/jpeg") meta = readExif(await file.arrayBuffer()); } catch (_) {}
+      try { if (file.type === "image/jpeg" || heic) meta = readExif(await file.arrayBuffer()); } catch (_) {}
       let bmp;
       try { bmp = await createImageBitmap(file); }
-      catch (_) { bmp = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = URL.createObjectURL(file); }); }
+      catch (_) {
+        try { bmp = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = URL.createObjectURL(file); }); }
+        catch (e2) { if (heic) { setStatus("This browser can't open HEIC photos (Safari on iPhone and Mac can). Open this page in Safari, or use the Take photo tab.", "err"); return; } throw e2; }
+      }
       const w0 = bmp.width, h0 = bmp.height, sc = Math.min(1, 2000 / Math.max(w0, h0));
       const W = Math.round(w0 * sc), H = Math.round(h0 * sc);
       const work = document.createElement("canvas"); work.width = W; work.height = H;
       const wctx = work.getContext("2d", { willReadFrequently: true }); wctx.drawImage(bmp, 0, 0, W, H);
       Object.assign(st, { file, meta, W, H, work, ids: [], recog: null, excluded: new Set(), horizon: [], verticals: [], pending: null, sel: null, history: [], result: null, when: null, timeFromExif: null, autoHorizon: false, autoVerticals: false, view: null, sky: null, moon: null, rough: null });
       st.f35 = meta.f35 || null;
+      // phone gravity: from the camera tab's live motion sensor, or the iPhone's AccelerationVector in the file
+      st.capture = capture || null; st.captureMs = null;
+      st.gravity = capture && capture.gravity ? capture.gravity : meta.accel ? S.gravityFromAccel(meta.accel, meta.orientation || 6) : null;
       await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
       st.gray = S.toGray(wctx.getImageData(0, 0, W, H));
       await modelsReady;
@@ -153,7 +204,7 @@
       const view = $("view"); view.width = W; view.height = H;
       drop.hidden = true; $("plate").hidden = false; $("example").hidden = true; $("fix").hidden = true;
       $("d").value = ""; $("t").value = ""; tzSel.value = ""; $("acc").value = "600";
-      const filled = prefillFromExif(meta);
+      const filled = capture ? prefillFromCapture(capture) : prefillFromExif(meta);
       // horizon: find it automatically, the person can adjust
       const hz = P.detectHorizon(st.gray, W, H);
       if (hz && hz.length >= 3) { st.horizon = hz; st.autoHorizon = true; }
@@ -176,18 +227,19 @@
           const s0 = S.solve({ W, H, jd: null, jdDate: S.jdFromDate(new Date()), ids: st.ids, detections: st.dets, horizon: [], verticals: [] });
           if (s0.ok) {
             const used = s0.matches.filter(m => m.used).map(m => cat.get(m.key)).filter(Boolean).map(c => c.v);
-            const fv = P.findVerticals(st.gray, W, H, s0.cam, st.sky, used);
+            const fv = P.findVerticals(st.gray, W, H, s0.cam, st.sky, used, st.gravity ? { zPrior: S.gravityZenith(s0.cam, st.gravity) } : {});
             if (fv && fv.lines.length >= 3) { st.verticals = fv.lines; st.autoVerticals = true; }
           }
         }
         let msg = `Recognised ${r.constellations.slice(0, 3).join(", ")} (${r.ids.length} stars).`;
         if (st.rejectedPoints) msg += ` The trained detector and trail filter set aside ${st.rejectedPoints} points that weren't stars.`;
         if (!r.confident) msg += " The match is weaker than usual; check the star names on the photo.";
+        if (st.gravity) msg += ` The ${capture ? "phone's motion sensor" : "photo file's gravity reading"} gives which way is up, and is checked against any horizon or edges.`;
         if (st.horizon.length) msg += " The horizon was found automatically; drag any point that sits off the true edge.";
         else if (st.autoVerticals) msg += ` No horizon, so it found ${st.verticals.length} vertical edges on buildings to tell which way is up (green lines). Delete any that aren't truly vertical.`;
-        else msg += " Mark the horizon, or trace 2 vertical edges such as building corners, so the page knows which way is up.";
+        else if (!st.gravity) msg += " Mark the horizon, or trace 2 vertical edges such as building corners, so the page knows which way is up.";
         if (meta.gps) msg += ` This photo has a GPS tag (${meta.gps.lat.toFixed(4)}, ${meta.gps.lon.toFixed(4)}), so you can test the star fix against it.`;
-        msg += filled ? " Date and time came from the photo; check them, then press Find location." : " Add the date and time, then press Find location.";
+        msg += capture ? " Time came from your phone's clock." : filled ? " Date and time came from the photo; check them, then press Find location." : " Add the date and time, then press Find location.";
         setStatus(msg);
       } else {
         const n = st.dets.length;
@@ -198,12 +250,14 @@
           + ` Add the date and time and press Find location for a rough answer from ${fb}.`, "err");
       }
       render();
-      if (!filled) $("d").focus();
+      if (capture && r.ok) { st.when = readWhen(); runSolve(); }
+      else if (!filled) $("d").focus();
     } catch (e) {
       setStatus("That image couldn't be opened. Try a JPEG or PNG.", "err");
     } finally { st.busy = false; syncGo(); updateTools(); }
   }
   fileIn.addEventListener("change", () => loadPhoto(fileIn.files[0]));
+  window.StarfixApp = { loadPhoto };
   ["dragenter", "dragover"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); }));
   ["dragleave", "drop"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("over"); }));
   drop.addEventListener("drop", e => loadPhoto(e.dataTransfer.files[0]));
@@ -357,7 +411,7 @@
     const r = S.solve({
       W: st.W, H: st.H, jd: when.jd != null ? when.jd : null, jdDate: when.jdDate, ids: st.ids, detections: st.dets, planets: st.planets,
       excluded: st.excluded, horizon: st.horizon, verticals: st.verticals, horizonType: $("htype").value, seaHeight: Number($("hgt").value) || 0,
-      timeSigmaSec: when.acc, tapSigmaPx: 1.2, f35: st.f35
+      timeSigmaSec: when.acc, tapSigmaPx: 1.2, f35: st.f35, gravity: st.gravity || undefined
     });
     if (r.ok) applyLearnedAccuracy(r);
     st.result = r.ok ? r : null; st.when = when;
@@ -464,7 +518,7 @@
       for (const m of rows) {
         const tr = el("tr", m.used ? "" : "off");
         tr.append(el("td", null, m.name), el("td", null, conOf(m.name)));
-        const sc = el("td"); sc.append(el("span", "src " + (m.source === "auto" ? "auto" : "claude"), m.source === "auto" ? "Auto-matched" : "Pattern")); tr.append(sc);
+        const sc = el("td"); sc.append(el("span", "src " + (m.source === "auto" ? "auto" : "pattern"), m.source === "auto" ? "Auto-matched" : "Pattern")); tr.append(sc);
         tr.append(el("td", "num", m.mag.toFixed(1)), el("td", "num", isFinite(m.resArcmin) ? m.resArcmin.toFixed(1) + "′" : "—"));
         const td = el("td"); const cb = el("input"); cb.type = "checkbox"; cb.checked = !m.manualOff; cb.setAttribute("aria-label", "Use " + m.name);
         cb.title = m.manualOff ? "Excluded by you" : m.used ? "Used in the fix" : "Rejected automatically: doesn't fit the others";
@@ -484,6 +538,7 @@
       const f35 = r.cam.f / Math.hypot(st.W, st.H) * 43.27;
       camL.push({ name: Math.round(f35) + " mm equivalent lens", note: "Focal length solved from the stars" + (st.f35 ? ` (photo file says ${st.f35} mm)` : "") });
       camL.push({ name: "Lens distortion " + (r.cam.k1 * 100).toFixed(1) + "%", note: "Barrel or pincushion bend solved from the stars" });
+      if (st.gravity) camL.push({ name: r.zen && r.zen.fromGravity ? "Up from the phone's gravity sensor" : "Phone's gravity sensor agrees", note: (st.capture ? "Read live from the motion sensor" : "Read from the photo file (Apple AccelerationVector)") + (r.rejectedCue ? `; the ${r.rejectedCue === "horizon" ? "detected horizon" : "detected edges"} disagreed with it by several degrees and were set aside` : "") });
       if (r.joint && st.horizon.length) camL.push({ name: "Terrain " + (r.joint.hoffDeg >= 0 ? "+" : "−") + Math.abs(r.joint.hoffDeg).toFixed(2) + "° above true level", note: "Solved jointly from the horizon marks and the refraction of low stars" });
     }
     list("groundClues", camL.length ? camL : [{ name: "Waiting for a fix" }]);

@@ -12,7 +12,7 @@ const CON = { And: "Andromeda", Aql: "Aquila", Aqr: "Aquarius", Ara: "Ara", Ari:
 const MAX_SIDE = 50 * D2R, MIN_SIDE = 0.7 * D2R, BIN = 0.25 * D2R;
 let INDEX = null;
 function buildIndex(cat) {
-  const stars = [...cat.values()].filter(s => !s.planet);
+  const stars = [...cat.values()].filter(s => !s.planet && !s.extra);   // pattern index: bright stars only
   const n = stars.length, V = stars.map(s => s.v);
   const A = []; for (let i = 0; i < n; i++) { A.push(new Float64Array(n)); }
   for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { const a = Math.acos(Math.max(-1, Math.min(1, dot(V[i], V[j])))); A[i][j] = A[j][i] = a; }
@@ -152,8 +152,28 @@ async function recognize(dets, W, H, cat, opts = {}) {
   }
   if (!best || best.score < 9 || best.k < 5) return { ok: false, reason: "weak", score: best ? best.score : 0, tried };
   const ids = best.matched.map(([s, q]) => ({ name: stars[s].name, con: stars[s].con, mag: stars[s].mag, x: verify[q].x, y: verify[q].y, source: "pattern" }));
+  const deep = densify(best.cam, cat, usable.slice(0, 400), ids, W, H, diag);
+  ids.push(...deep);
   const confident = best.score >= 14 && (!best.runnerUp || best.score >= 2 * best.runnerUp);
   return { ok: true, ids, f: best.cam.f, score: best.score, k: best.k, runnerUp: best.runnerUp || 0, confident, tried, constellations: constellationsOf(ids) };
+}
+// With the camera known, name fainter stars from the extended catalogue: a detection is accepted only
+// if it is the single detection near the predicted spot and no other catalogue star predicts nearby.
+function densify(cam, cat, dets, ids, W, H, diag) {
+  const extra = [...cat.values()].filter(s => s.extra); if (!extra.length) return [];
+  const tol = Math.max(2.5, Math.min(2.5 * (cam.rmsPx || 1), 0.003 * diag)), taken = new Set(ids.map(i => Math.round(i.x) + "," + Math.round(i.y)));
+  const pred = [];
+  for (const s of [...cat.values()]) { if (s.planet) continue; const q = project(cam, s.v); if (q && q[0] >= 0 && q[1] >= 0 && q[0] <= W && q[1] <= H) pred.push({ s, x: q[0], y: q[1] }); }
+  const out = [];
+  for (const p of pred) {
+    if (!p.s.extra) continue;
+    if (pred.some(o => o !== p && Math.hypot(o.x - p.x, o.y - p.y) < 3 * tol)) continue;        // crowded in the catalogue
+    const near = dets.filter(d => Math.hypot(d.x - p.x, d.y - p.y) < 2 * tol);
+    if (near.length !== 1 || Math.hypot(near[0].x - p.x, near[0].y - p.y) > tol) continue;     // ambiguous or missing in the photo
+    const k = Math.round(near[0].x) + "," + Math.round(near[0].y); if (taken.has(k)) continue; taken.add(k);
+    out.push({ name: p.s.name, con: p.s.con, mag: p.s.mag, x: near[0].x, y: near[0].y, source: "catalogue" });
+  }
+  return out;
 }
 function constellationsOf(ids) {
   const c = new Map(); for (const i of ids) if (i.con) c.set(i.con, (c.get(i.con) || 0) + 1);
@@ -262,17 +282,42 @@ function findVerticals(g, w, h, cam, sky, starVecs, opts = {}) {
     const sep = Math.acos(Math.min(1, d3(r1, r2)));
     return { s, r1, r2, mid: norm([r1[0] + r2[0], r1[1] + r2[1], r1[2] + r2[2]]), n: norm(cross(r1, r2)), sep, sig: (0.7 / cam.f) * Math.SQRT2 / Math.max(sep, 1e-3) };
   }).filter(it => it.sep > 0.6 * D2R);
-  const sinMin = Math.sin(1 * D2R), c0 = S.camRay(cam, cam.cx, cam.cy), cosRoll = Math.cos((opts.maxRollDeg || 55) * D2R), cosNear = Math.cos((opts.nearDeg || 20) * D2R);
+  const sinMin = Math.sin(1 * D2R), c0 = S.camRay(cam, cam.cx, cam.cy), cosRoll = Math.cos((opts.maxRollDeg || 55) * D2R);
   const projC = c => { const x = c[0] / c[2], y = c[1] / c[2], dd = 1 + cam.k1 * (x * x + y * y); return [cam.cx + cam.f * x * dd, cam.cy + cam.f * y * dd]; };
   const upright = z => { const zc = mulMV(cam.R, z), t = [zc[0] - d3(zc, c0) * c0[0], zc[1] - d3(zc, c0) * c0[1], zc[2] - d3(zc, c0) * c0[2]]; const tl = Math.hypot(t[0], t[1], t[2]); if (tl < 1e-6) return true; const e = 2e-3 / tl, p1 = projC(c0), p2 = projC([c0[0] + e * t[0], c0[1] + e * t[1], c0[2] + e * t[2]]); const dx = p2[0] - p1[0], dy = p2[1] - p1[1]; return -dy / Math.hypot(dx, dy) > cosRoll; };
-  const valid = z => starVecs.every(v => d3(v, z) > sinMin) && upright(z);
-  const support = z => {
-    let sc = 0; const inl = [];
-    for (let k = 0; k < items.length; k++) {
-      const it = items[k]; if (Math.abs(d3(it.mid, z)) > cosNear) continue; // edges pointing almost at the zenith can't tell
-      const res = Math.abs(d3(it.n, z)); if (res < Math.min(1.0 * D2R, Math.max(0.5 * D2R, 2 * it.sig))) { sc += Math.min(1, it.s.len / 120); inl.push(k); }
+  // with the phone's gravity reading, only zenith hypotheses within gateDeg of it are considered:
+  // this rules out roofline/balcony bundles that would otherwise fake a zenith
+  const cosGate = opts.zPrior ? Math.cos((opts.gateDeg || 3.5) * D2R) : -2;
+  const valid = z => starVecs.every(v => d3(v, z) > sinMin) && upright(z) && (!opts.zPrior || d3(z, opts.zPrior) > cosGate);
+  // Any two planes meet in a line, so two bundles of near-identical edges (say a door frame and a
+  // roofline) always "agree" on some zenith even when one bundle is horizontal. Edges whose planes
+  // through the camera are nearly the same (normals within PLANE_SEP) are therefore grouped and count
+  // once, and a zenith must be backed by at least MIN_PLANES distinct planes: three planes meeting in
+  // one line is a real convergence, not a coincidence of geometry.
+  const PLANE_SEP = (opts.planeSepDeg || 1.5) * D2R, MIN_PLANES = opts.minPlanes || 3;
+  const groupPlanes = ks => {
+    const groups = [];
+    for (const k of ks.slice().sort((a, b) => items[b].s.len - items[a].s.len)) {
+      const g = groups.find(gr => Math.abs(d3(items[gr[0]].n, items[k].n)) > Math.cos(PLANE_SEP));
+      if (g) g.push(k); else groups.push([k]);
     }
-    return { sc, inl };
+    return groups;
+  };
+  // Edges that come very close to a candidate zenith pass "through" it whatever their direction, so
+  // they cannot vote for it. Only those are skipped: edges within nearDeg (5 deg) of the zenith or
+  // within their own length of it. (An earlier rule skipped everything within 20 deg, which threw away
+  // the useful edges when the camera points nearly straight up and the zenith is inside the picture.)
+  const NEAR = (opts.nearDeg || 5) * D2R;
+  const support = z => {
+    const inl = [];
+    for (let k = 0; k < items.length; k++) {
+      const it = items[k], dz = Math.acos(Math.max(-1, Math.min(1, d3(it.mid, z))));
+      if (dz < Math.max(NEAR, 0.75 * it.sep)) continue;
+      const res = Math.abs(d3(it.n, z)); if (res < Math.min(1.0 * D2R, Math.max(0.5 * D2R, 2 * it.sig))) inl.push(k);
+    }
+    const groups = groupPlanes(inl);
+    let sc = 0; for (const g of groups) sc += Math.min(1, items[g[0]].s.len / 120);
+    return { sc, inl, groups };
   };
   let best = null, second = null;
   for (let i = 0; i < items.length; i++) for (let j = i + 1; j < items.length; j++) {
@@ -280,16 +325,30 @@ function findVerticals(g, w, h, cam, sky, starVecs, opts = {}) {
     z = [z[0] / zl, z[1] / zl, z[2] / zl];
     for (const zz of [z, [-z[0], -z[1], -z[2]]]) {
       if (!valid(zz)) continue;
-      const r = support(zz); if (r.inl.length < 2) continue;
+      const r = support(zz); if (r.groups.length < MIN_PLANES) continue;
       if (!best || r.sc > best.sc) { if (best && d3(best.z, zz) < Math.cos(3 * D2R)) second = best; best = { z: zz, ...r }; }
       else if ((!second || r.sc > second.sc) && d3(best.z, zz) < Math.cos(3 * D2R)) second = { z: zz, ...r };
     }
   }
-  if (!best || best.inl.length < 3) return null;
+  if (!best || best.groups.length < MIN_PLANES) return null;
+  // refine: the direction closest to lying in every agreeing plane (one plane per group), then
+  // re-collect the edges that agree with it; a pair of edges alone fixes the zenith only roughly
+  for (let round = 0; round < 3; round++) {
+    const M = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (const g of best.groups) { const nn = items[g[0]].n; for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) M[a][b] += nn[a] * nn[b]; }
+    const { values, vectors } = S.jacobiEigen(M); let bi = 0; for (let k = 1; k < 3; k++) if (values[k] < values[bi]) bi = k;
+    let z = norm(vectors[bi]); if (d3(z, best.z) < 0) z = [-z[0], -z[1], -z[2]];
+    if (!valid(z)) break;
+    const r = support(z); if (r.groups.length < MIN_PLANES) break;
+    const moved = d3(z, best.z) < Math.cos(0.01 * D2R); best = { z, ...r }; if (!moved) break;
+  }
+  // one edge per distinct plane (the longest): repeated edges of one door frame are one measurement,
+  // and counting them separately would make the solver far too sure of itself
+  const reps = best.groups.map(g => g[0]);
   return {
-    z: best.z, support: best.sc, runnerUp: second ? second.sc : 0, nSegments: items.length,
-    lines: best.inl.map(k => [{ x: items[k].s.x1, y: items[k].s.y1 }, { x: items[k].s.x2, y: items[k].s.y2 }]),
-    confident: best.inl.length >= 3 && (!second || best.sc >= 1.5 * second.sc)
+    z: best.z, support: best.sc, runnerUp: second ? second.sc : 0, nSegments: items.length, nPlanes: reps.length, nRaw: best.inl.length,
+    lines: reps.map(k => [{ x: items[k].s.x1, y: items[k].s.y1 }, { x: items[k].s.x2, y: items[k].s.y2 }]),
+    confident: reps.length >= MIN_PLANES && (!second || best.sc >= 1.5 * second.sc)
   };
 }
 
@@ -366,6 +425,6 @@ function belowFn(pts, margin) {
   };
 }
 
-const api = { removeTrails, lineSegments, findVerticals, skyMask, buildIndex, recognize, detectHorizon, belowFn, constellationsOf, CON };
+const api = { densify, removeTrails, lineSegments, findVerticals, skyMask, buildIndex, recognize, detectHorizon, belowFn, constellationsOf, CON };
 if (typeof module !== "undefined" && module.exports) module.exports = api; else root.StarfixPattern = api;
 })(typeof window !== "undefined" ? window : globalThis);

@@ -244,6 +244,15 @@ function parseHMS(s) { const p = s.trim().split(/\s+/).map(Number); return (p[0]
 function parseDMS(s) { const neg = s.trim()[0] === "-"; const p = s.replace(/^[+-]/, "").trim().split(/\s+/).map(Number); const v = p[0] + p[1] / 60 + p[2] / 3600; return neg ? -v : v; }
 const CATALOG = RAW.map(r => ({ name: r[0], con: r[1], ra: parseHMS(r[2]), dec: parseDMS(r[3]), mag: r[4], pmRA: r[5] || 0, pmDec: r[6] || 0 }));
 const BY_NAME = new Map(CATALOG.map(s => [s.name.toLowerCase(), s]));
+// optional extended catalogue (models/stars_extra.json, built by tools/build_catalog.py): fainter stars used
+// after recognition to match more points. Rows: [name, con, raDeg, decDeg, mag, pmRA, pmDec]
+function addStars(rows) {
+  let n = 0;
+  for (const r of rows || []) { const k = String(r[0]).toLowerCase(); if (BY_NAME.has(k)) continue;
+    const s = { name: r[0], con: r[1] || "", ra: +r[2], dec: +r[3], mag: +r[4], pmRA: +r[5] || 0, pmDec: +r[6] || 0, extra: true };
+    CATALOG.push(s); BY_NAME.set(k, s); n++; }
+  return n;
+}
 
 // ---------- vectors ----------
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -292,7 +301,7 @@ function catalogOfDate(jd, planets) {
   for (const s of CATALOG) {
     const dec = s.dec + s.pmDec * yrs / 3.6e6, ra = s.ra + s.pmRA * yrs / 3.6e6 / Math.cos(s.dec * D2R);
     const v = norm(add(radec2vec(ra, dec), ab));
-    out.set(s.name.toLowerCase(), { name: s.name, mag: s.mag, con: s.con, v: norm(mulMV(P, v)) });
+    out.set(s.name.toLowerCase(), { name: s.name, mag: s.mag, con: s.con, v: norm(mulMV(P, v)), extra: !!s.extra });
   }
   for (const p of planets || []) out.set(p.name.toLowerCase(), { name: p.name, mag: p.mag, con: p.con || "", v: norm(mulMV(P, p.vJ2000)), planet: true });
   return out;
@@ -534,6 +543,7 @@ function solveZenith(cam, cues, starVecs) {
         if (!L[i].ok || !L[j].ok) continue;
         let z = cross(L[i].n, L[j].n); const zl = Math.hypot(z[0], z[1], z[2]); if (zl < Math.sin(2 * D2R)) continue;
         z = scale(z, 1 / zl); if (dot(z, mean) < 0) z = scale(z, -1);
+        if (starVecs.some(v => dot(v, z) < Math.sin(1 * D2R))) continue; // every star must be above the horizon this zenith implies
         let c = 0; for (const l of L) { if (!l.ok) continue; const r = dot(z, l.n) / l.sig; c += Math.min(r * r, 9); }
         if (c < bestCost) { bestCost = c; best = z; }
       }
@@ -662,6 +672,33 @@ function jointAdjust(cam0, z0, pairs, cues, opt) {
 }
 
 // ---------- full pipeline ----------
+const ROUGH_K = 2; // terrain sigma >= ROUGH_K x horizon roughness (deg)
+// ---------- phone gravity ----------
+// iPhones store the accelerometer's gravity reading with each photo (Apple MakerNote
+// "AccelerationVector"); the website's camera tab reads the same sensor live. In the display
+// camera frame used here (x right, y down, z out of the lens) it is the direction of "down".
+// Measured on 10 real photos against star-solved truth: median 0.73 deg, per-axis sigma ~0.65 deg.
+const GRAVITY_SIG_DEG = 0.65, GRAVITY_GATE_DEG = 3.5;
+const zbasis = zz => { let e = cross([0, 0, 1], zz); if (Math.hypot(e[0], e[1], e[2]) < 1e-9) e = [0, 1, 0]; e = norm(e); return { e, n: cross(zz, e) }; };
+const vsub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+// Apple's AccelerationVector is in the phone's portrait frame (x right, y up, z out of the screen) and
+// points down. Convert to the display camera frame for the photo's EXIF orientation. Orientation 6
+// (phone held upright; nearly all portrait photos) was verified on real photos; 1, 3 and 8 follow
+// from the same geometry but have not yet been checked on real photos.
+function gravityFromAccel(acc, orientation) {
+  const d6 = [acc[0], -acc[1], -acc[2]];                 // display frame of an upright-held photo
+  const xs = d6[1], ys = -d6[0];                          // the stored (sensor) frame
+  const o = orientation || 6;
+  const [x, y] = o === 1 ? [xs, ys] : o === 3 ? [-xs, -ys] : o === 8 ? [ys, -xs] : [-ys, xs];
+  return { down: norm([x, y, d6[2]]), verified: o === 6 };
+}
+function gravityZenith(cam, g) {
+  const d = norm(g.down); return norm(scale(mulMtV(cam.R, d), -1));    // sky-frame zenith
+}
+function gravityZen(z, sigDeg) {
+  const { e, n } = zbasis(z), s2 = (sigDeg * D2R) ** 2;
+  return { z, e, n, C: [[s2, 0], [0, s2]], nh: 0, nv: 0, resid: [], fromGravity: true };
+}
 const SYS = { sea: 0.04, flat: 0.15, hills: 0.5, mountains: 1.2, trees: 0.8, buildings: 0.6 }; // horizon systematic, deg
 function dipDeg(heightM) { return 1.76 * Math.sqrt(Math.max(0, heightM)) / 60; }
 
@@ -675,13 +712,13 @@ function solve(inp) {
   for (const id of inp.ids || []) {
     const c = cat.get(String(id.name).toLowerCase()); if (!c) continue;
     if (base.some(b => b.key === c.name.toLowerCase())) continue;
-    base.push({ key: c.name.toLowerCase(), name: c.name, mag: c.mag, x: id.x, y: id.y, v0: c.v, source: id.source || "claude", manualOff: inp.excluded && inp.excluded.has(c.name.toLowerCase()) });
+    base.push({ key: c.name.toLowerCase(), name: c.name, mag: c.mag, x: id.x, y: id.y, v0: c.v, source: id.source || "pattern", manualOff: inp.excluded && inp.excluded.has(c.name.toLowerCase()) });
   }
   if (base.filter(b => !b.manualOff).length < 3) return { ok: false, reason: "few_stars", n: base.length };
 
   const horizonAlt = inp.horizonType === "sea" ? -dipDeg(inp.seaHeight == null ? 2 : inp.seaHeight) : 0;
   const cues = { horizon: inp.horizon || [], verticals: inp.verticals || [], tapSigmaPx: inp.tapSigmaPx || 1.2, horizonAlt, noConsensus: !!inp.noConsensus };
-  let zen = null, cam = null, used = null, pairs = base.slice();
+  let zen = null, cam = null, used = null, pairs = base.slice(), rejectedCue = null;
   for (let iter = 0; iter < 5; iter++) {
     const vecs = pairs.map(p => zen ? refractToward(p.v0, zen.z) : p.v0);
     const fitPairs = pairs.map((p, i) => ({ x: p.x, y: p.y, v: vecs[i], manualOff: p.manualOff }));
@@ -707,9 +744,18 @@ function solve(inp) {
         pairs.push({ key, name: c.name, mag: c.mag, x: b1.x, y: b1.y, v0: c.v, source: "auto" });
       }
     }
-    if (!cues.horizon.length && !cues.verticals.length) { zen = null; break; }
-    const sv = pairs.filter((_, i) => used[i] !== false).map(p => p.v0);
-    const z2 = solveZenith(cam, cues, sv.length ? sv : pairs.map(p => p.v0));
+    const zg = inp.gravity ? gravityZenith(cam, inp.gravity) : null, gSig = inp.gravity ? (inp.gravity.sigDeg || GRAVITY_SIG_DEG) : 0;
+    let z2 = null;
+    if (cues.horizon.length || cues.verticals.length) {
+      const sv = pairs.filter((_, i) => used[i] !== false).map(p => p.v0);
+      z2 = solveZenith(cam, cues, sv.length ? sv : pairs.map(p => p.v0));
+      // a horizon or set of edges that disagrees with the phone's gravity by more than the gate is
+      // not level / not vertical (foreground standing in for the horizon, rooflines taken for verticals)
+      if (z2 && zg && angle(z2.z, zg) > Math.max(GRAVITY_GATE_DEG, 4 * gSig) * D2R) {
+        rejectedCue = cues.horizon.length ? "horizon" : "edges"; cues.horizon = []; cues.verticals = []; z2 = null;
+      }
+    }
+    if (!z2 && zg) z2 = gravityZen(zg, gSig);
     if (!z2) { zen = null; break; }
     const moved = zen ? angle(zen.z, z2.z) : 1;
     zen = z2;
@@ -731,24 +777,61 @@ function solve(inp) {
   const fov = { h: 2 * Math.atan(W / 2 / cam.f) * R2D, v: 2 * Math.atan(H / 2 / cam.f) * R2D };
   const out = { ok: true, cam, matches, rmsPx, rmsArcmin: rmsPx / degPx * 60, nUsed: usedM.length, fov, zen: null, horizonAlt };
   if (!zen) { out.reason = "no_cues"; return out; }
+  out.rejectedCue = rejectedCue; out.usedGravity = !!inp.gravity;
 
   // final joint adjustment over everything that was kept
   const keep = matches.filter(m => m.used);
+  // Terrain uncertainty: the prior for the chosen horizon type, widened when the horizon line itself
+  // is bumpy. A ragged "horizon" usually means nearby grass, bushes, people or cars standing in for
+  // the distant one, and those sit an unknown amount above true level.
+  let roughDeg = 0;
+  if (cues.horizon.length >= 4) {
+    const hp = cues.horizon, n0 = hp.length, mx = hp.reduce((s, p) => s + p.x, 0) / n0, my = hp.reduce((s, p) => s + p.y, 0) / n0;
+    let sxx = 0, sxy = 0; for (const p of hp) { sxx += (p.x - mx) ** 2; sxy += (p.x - mx) * (p.y - my); }
+    const a = sxx > 0 ? sxy / sxx : 0; let rr = 0; for (const p of hp) rr += (p.y - my - a * (p.x - mx)) ** 2;
+    roughDeg = Math.sqrt(rr / Math.max(1, n0 - 2)) / cam.f * R2D;
+  }
   const sysH = SYS[inp.horizonType] ?? 0.3;
+  const roughSig = inp.horizonType === "sea" ? 0 : ROUGH_K * roughDeg * D2R; // added to the reported uncertainty below
   const cuesJ = { ...cues, verticals: zen.keptVerticals || cues.verticals };
   out.keptVerticals = cuesJ.verticals;
-  const ja = jointAdjust(cam, zen.z, keep.map(m => ({ x: m.x, y: m.y, v0: pairs.find(p => p.key === m.key).v0 })), cuesJ, {
+  const ja = zen.fromGravity ? null : jointAdjust(cam, zen.z, keep.map(m => ({ x: m.x, y: m.y, v0: pairs.find(p => p.key === m.key).v0 })), cuesJ, {
     sigStarPx: Math.max(0.35, rmsPx * 0.9), sigTapRad: (cues.tapSigmaPx || 1.2) / cam.f, terrainSigRad: inp.assumeLevel ? 1e-7 : sysH * D2R,
     vertSigRad: LEAN, useK1: keep.length >= 7 && inp.k1 !== false, refrFrac: 0.1
   });
   if (ja) { cam = ja.cam; out.cam = cam; zen = { ...zen, z: ja.z, e: ja.e, n: ja.n }; out.joint = { hoffDeg: ja.hoffDeg, hoffSigDeg: ja.hoffSigDeg, infl: ja.infl }; }
+  // fuse the phone's gravity with the sky-ground solution (both are estimates of the same zenith)
+  let gravFused = false;
+  if (inp.gravity && !zen.fromGravity) {
+    const zg = gravityZenith(cam, inp.gravity), gs2 = ((inp.gravity.sigDeg || GRAVITY_SIG_DEG) * D2R) ** 2;
+    const Cz = ja ? ja.C : zen.C, Ci = inv2(Cz);
+    if (Ci) {
+      const d = [dot(vsub(zg, zen.z), zen.e), dot(vsub(zg, zen.z), zen.n)];
+      const A = [[Ci[0][0] + 1 / gs2, Ci[0][1]], [Ci[1][0], Ci[1][1] + 1 / gs2]], Ai = inv2(A);
+      const x = [Ai[0][0] * d[0] / gs2 + Ai[0][1] * d[1] / gs2, Ai[1][0] * d[0] / gs2 + Ai[1][1] * d[1] / gs2];
+      const z = norm(add(zen.z, add(scale(zen.e, x[0]), scale(zen.n, x[1])))), { e, n } = zbasis(z);
+      zen = { ...zen, z, e, n, Cfused: Ai }; gravFused = true;
+    }
+  }
   const { ra, dec } = vec2radec(zen.z);
   out.lat = dec;
   const floor = Math.pow(0.004 * D2R, 2); // catalog / model floor
   // calibration: widen the formal uncertainty so ~90% of simulated fixes land inside 2 sigma
   const CAL = { sea: 1.1, flat: 1.15, hills: 1.5, mountains: 1.75, trees: 1.6, buildings: 1.4 };
-  const kc = (zen.nh ? (CAL[inp.horizonType] || 1.5) : 1.3) ** 2;
-  const C0 = ja ? ja.C : [[zen.C[0][0] + (sysH * D2R) ** 2, zen.C[0][1]], [zen.C[1][0], zen.C[1][1] + (sysH * D2R) ** 2]];
+  const kc = zen.fromGravity ? 1 : (zen.nh ? (CAL[inp.horizonType] || 1.5) : 1.3) ** 2;
+  const C0b = zen.fromGravity ? zen.C : ja ? ja.C : [[zen.C[0][0] + (sysH * D2R) ** 2, zen.C[0][1]], [zen.C[1][0], zen.C[1][1] + (sysH * D2R) ** 2]];
+  // a raised, ragged horizon tilts the zenith towards (or away from) the direction the camera faces:
+  // add that systematic along the camera's horizontal heading, in the zenith's east/north tangent plane
+  let C0 = C0b;
+  if (roughSig > 0 && zen.nh) {
+    const fwd0 = mulMtV(cam.R, [0, 0, 1]), ue = dot(fwd0, zen.e), un = dot(fwd0, zen.n), ul = Math.hypot(ue, un) || 1, u = [ue / ul, un / ul];
+    C0 = [[C0b[0][0] + roughSig * roughSig * u[0] * u[0], C0b[0][1] + roughSig * roughSig * u[0] * u[1]],
+          [C0b[1][0] + roughSig * roughSig * u[1] * u[0], C0b[1][1] + roughSig * roughSig * u[1] * u[1]]];
+  }
+  if (gravFused) { // combine the (calibration-widened) cue covariance with gravity's, in information form
+    const gs2 = ((inp.gravity.sigDeg || GRAVITY_SIG_DEG) * D2R) ** 2, Ci = inv2(C0.map(r => r.map(v => v * kc)));
+    if (Ci) { const F = inv2([[Ci[0][0] + 1 / gs2, Ci[0][1]], [Ci[1][0], Ci[1][1] + 1 / gs2]]); if (F) C0 = F.map(r => r.map(v => v / kc)); }
+  }
   const C = [[C0[0][0] * kc + floor, C0[0][1] * kc], [C0[1][0] * kc, C0[1][1] * kc + floor]];
   const Ct = ja ? [[ja.Ctight[0][0] * kc + floor, ja.Ctight[0][1] * kc], [ja.Ctight[1][0] * kc, ja.Ctight[1][1] * kc + floor]] : C;
   const cosLat = Math.max(0.02, Math.cos(dec * D2R));
@@ -785,7 +868,7 @@ function solve(inp) {
     nh: zen.nh || 0, nv: zen.nv || 0, hSpan: hx.length > 1 ? (Math.max(...hx) - Math.min(...hx)) / W : 0,
     hoffSigDeg: out.joint && zen.nh ? out.joint.hoffSigDeg : 0, hoffDeg: out.joint && zen.nh ? out.joint.hoffDeg : 0,
     lowStarFrac: usedV.length ? usedV.filter(v => Math.asin(dot(v, z)) * R2D < 10).length / usedV.length : 0,
-    camAlt: out.pointing.alt, lat: dec, timeSigmaSec: inp.timeSigmaSec || 0, horizonType: zen.nh ? (inp.horizonType || "flat") : "none"
+    roughDeg, gravity: inp.gravity ? 1 : 0, gravityOnly: zen.fromGravity ? 1 : 0, camAlt: out.pointing.alt, lat: dec, timeSigmaSec: inp.timeSigmaSec || 0, horizonType: zen.nh ? (inp.horizonType || "flat") : "none"
   };
   return out;
 }
@@ -796,6 +879,6 @@ function haversineKm(lat1, lon1, lat2, lon2) {
   return 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(a)));
 }
 
-const api = { jointAdjust, CATALOG, BY_NAME, catalogOfDate, precessionMatrix, gmstDeg, jdFromDate, refractionDeg, refractToward, radec2vec, vec2radec, project, unproject, camRay, fitCamera, robustFit, detectStars, toGray, snapEdge, solveZenith, solve, haversineKm, wahba, jacobiEigen, dipDeg, angle, norm, cross, dot, add, scale, mulMV, mulMtV, D2R, R2D };
+const api = { addStars, gravityFromAccel, gravityZenith, GRAVITY_SIG_DEG, jointAdjust, CATALOG, BY_NAME, catalogOfDate, precessionMatrix, gmstDeg, jdFromDate, refractionDeg, refractToward, radec2vec, vec2radec, project, unproject, camRay, fitCamera, robustFit, detectStars, toGray, snapEdge, solveZenith, solve, haversineKm, wahba, jacobiEigen, dipDeg, angle, norm, cross, dot, add, scale, mulMV, mulMtV, D2R, R2D };
 if (typeof module !== "undefined" && module.exports) module.exports = api; else root.Starfix = api;
 })(typeof window !== "undefined" ? window : globalThis);

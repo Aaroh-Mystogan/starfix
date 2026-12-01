@@ -1,4 +1,4 @@
-/* Exports the full solution for the real test photograph (for the paper's figure and case study).
+/* Exports the full solution for the real test photograph (for a figure and case study).
    Needs the site served locally and Playwright.
    node experiments/exp_realphoto.js <photo> <site url> > experiments/results/real_photo.json */
 "use strict";
@@ -19,7 +19,7 @@ const { chromium } = require("playwright"); const fs = require("fs");
     const raw = S.detectStars(gray, W, H, 2000, sky.isSky).stars;
     let dets = raw.filter(d => { const f = ML.patchFeatures(gray, W, H, d.x, d.y); return !f || ML.mlpForward(model, f) >= model.threshold; });
     const nML = dets.length; const tr = P.removeTrails(dets, W, H); dets = tr.dets.slice(0, 300);
-    const truth = { lat: 40.1164, lon: -88.2434 };
+    const truth = { lat: 40.1058, lon: -88.2384 }; // 1009 S First St, Champaign (the photographer's apartment)
     const jd = S.jdFromDate(new Date("2026-11-12T07:01:00Z")), cat = S.catalogOfDate(jd, []);
     const r = await P.recognize(dets, W, H, cat, {});
     const s0 = S.solve({ W, H, jd, ids: r.ids, detections: dets, horizon: [], verticals: [] });

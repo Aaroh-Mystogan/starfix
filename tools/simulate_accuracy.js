@@ -22,6 +22,11 @@ function refract(v, z, k) { const alt = Math.asin(Math.max(-1, Math.min(1, dot(v
 const HT = ["sea", "flat", "hills", "mountains", "trees", "buildings"];
 const TERRAIN = { sea: null, flat: () => Math.abs(gauss() * 0.08), hills: () => U(0.1, 1.2), mountains: () => U(0.4, 3.5), trees: () => U(0.2, 2.5), buildings: () => U(0.2, 2.5) };
 const BUMPS = { sea: 0.005, flat: 0.03, hills: 0.15, mountains: 0.35, trees: 0.3, buildings: 0.25 };
+// v2 (after the first real photos): ground-level phone photos often see grass, bushes, people or cars
+// instead of the distant horizon. Half of land horizons are raised by such foreground by 0.3-4 deg,
+// with extra raggedness, and the solver is not told.
+const GRAV_SIG = 0.65;
+const FOREGROUND_P = 0.5, FOREGROUND = () => U(0.3, 4), FG_BUMPS = 0.4;
 const CAMS = [ // 35 mm-equivalent focal length, aspect, weight
   [13, 4 / 3, 2], [24, 4 / 3, 5], [26, 4 / 3, 5], [14, 3 / 2, 2], [20, 3 / 2, 2], [24, 3 / 2, 2], [35, 3 / 2, 1]
 ];
@@ -39,14 +44,15 @@ function trial() {
   const W = 2000, H = Math.round(2000 / cam0[1]), f = cam0[0] * Math.hypot(W, H) / 43.27;
   const vfov = 2 * Math.atan(H / 2 / f) * R2D;
   const useVerticals = rnd() < 0.3;
-  const alt = useVerticals ? U(10, 80) : U(0.12, 0.42) * vfov;
+  const alt = useVerticals ? U(10, 88) : U(0.12, 0.42) * vfov; // v2: up to 88 deg, so the zenith can be inside the frame
   const az = U(0, 360), roll = gauss() * 3 * D2R, k1 = cam0[0] <= 16 ? U(0.02, 0.08) : U(0, 0.04);
   const fwd = dir(az, alt); const right = norm(cross(fwd, z)), down = cross(fwd, right);
   const cam = { R: [add(scale(right, Math.cos(roll)), scale(down, Math.sin(roll))), add(scale(down, Math.cos(roll)), scale(right, -Math.sin(roll))), fwd], f, k1, cx: W / 2, cy: H / 2 };
   // horizon & terrain
   const htype = pick(HT, [15, 25, 25, 15, 12, 8]);
   const trueHeight = Math.exp(U(Math.log(0.5), Math.log(60)));
-  const terrain = htype === "sea" ? -S.dipDeg(trueHeight) : TERRAIN[htype]();
+  const terrain0 = htype === "sea" ? -S.dipDeg(trueHeight) : TERRAIN[htype]();
+  const fg = htype !== "sea" && rnd() < FOREGROUND_P ? FOREGROUND() : 0, terrain = terrain0 + fg;
   // stars
   const kRef = 1 + 0.08 * gauss(), cNoise = Math.exp(U(Math.log(0.25), Math.log(2.5))), drop = U(0, 0.4), keepN = Math.round(U(6, 40));
   const vis = [];
@@ -68,7 +74,8 @@ function trial() {
       let best = null;
       for (let A = az - 90; A <= az + 90; A += 0.25) { const q = S.project(cam, dir(A, terrain)); if (q && (!best || Math.abs(q[0] - tx) < Math.abs(best.q[0] - tx))) best = { A, q }; }
       if (!best) continue;
-      const q = S.project(cam, dir(best.A, terrain + BUMPS[htype] * gauss()));
+      const bump = fg ? (BUMPS[htype] + FG_BUMPS) * Math.abs(gauss()) : BUMPS[htype] * gauss(); // foreground only ever sticks up
+      const q = S.project(cam, dir(best.A, terrain + bump));
       if (q && q[1] > 0 && q[1] < H) horizon.push({ x: q[0] + 1.2 * gauss(), y: q[1] + 1.2 * gauss() });
     }
     if (horizon.length < 2) return null;
@@ -85,16 +92,37 @@ function trial() {
       if (p1 && p2 && p1[0] > 0 && p1[0] < W && p1[1] > 0 && p1[1] < H && p2[0] > 0 && p2[0] < W && p2[1] > 0 && p2[1] < H && Math.hypot(p1[0] - p2[0], p1[1] - p2[1]) > 40)
         verticals.push([{ x: p1[0] + tap * gauss(), y: p1[1] + tap * gauss() }, { x: p2[0] + tap * gauss(), y: p2[1] + tap * gauss() }]);
     }
+    // v2: horizontal building lines (rooflines, balconies, siding) seen when looking up past a building.
+    // They converge on a point on the horizon, not the zenith, and can outnumber the true verticals.
+    if (rnd() < 0.4) {
+      const Ah = az + U(-60, 60), hdir = dir(Ah, 0), nH = Math.round(U(2, 6));
+      const A0 = az + U(-0.4, 0.4) * hfov;
+      for (let i = 0; i < nH; i++) {
+        const base = dir(A0 + U(-0.15, 0.15) * hfov, alt - U(0.05, 0.45) * vfov2), t = U(0.15, 0.6);
+        const p1 = S.project(cam, norm(add(base, scale(hdir, -t)))), p2 = S.project(cam, norm(add(base, scale(hdir, t))));
+        if (p1 && p2 && p1[0] > 0 && p1[0] < W && p1[1] > 0 && p1[1] < H && p2[0] > 0 && p2[0] < W && p2[1] > 0 && p2[1] < H && Math.hypot(p1[0] - p2[0], p1[1] - p2[1]) > 40)
+          verticals.push([{ x: p1[0] + tap * gauss(), y: p1[1] + tap * gauss() }, { x: p2[0] + tap * gauss(), y: p2[1] + tap * gauss() }]);
+      }
+    }
     if (verticals.length < 2) return null;
   }
   const acc = pick(ACC, ACCW), clockErr = gauss() * acc / 2;
-  const r = S.solve({ W, H, jd: jd + clockErr / 86400, ids, detections: [], horizon, verticals, horizonType: useVerticals ? undefined : htype, seaHeight: 2, timeSigmaSec: acc, tapSigmaPx: 1.2 });
+  // v3: the phone's gravity reading (iPhone AccelerationVector / the camera tab's motion sensor).
+  // 35% of trials have it alongside the horizon or edges, 15% have it as the only source of "up".
+  // Noise from 10 real photos: ~0.65 deg per axis; 3% of readings are spoiled by hand motion (3 deg).
+  const gmode = rnd(), gravity = gmode < 0.5 ? null : (() => {
+    const sd = (rnd() < 0.03 ? 3 : GRAV_SIG) * D2R, dn = S.mulMV(cam.R, scale(z, -1));
+    return { down: norm([dn[0] + sd * gauss(), dn[1] + sd * gauss(), dn[2] + sd * gauss()]) };
+  })();
+  const gravOnly = gravity && gmode > 0.85;
+  if (gravOnly) { horizon.length = 0; verticals.length = 0; }
+  const r = S.solve({ W, H, jd: jd + clockErr / 86400, ids, detections: [], horizon, verticals, horizonType: useVerticals || gravOnly ? undefined : htype, seaHeight: 2, timeSigmaSec: acc, tapSigmaPx: 1.2, gravity });
   if (!r.ok || r.lat == null || r.lon == null || !r.features) return null;
   const errN = (r.lat - lat) * 111.2, errE = ((r.lon - lon + 540) % 360 - 180) * 111.32 * Math.cos(lat * D2R);
-  return { ...r.features, calLatKm: r.sigLatKm, calLonKm: r.sigLonKm, errN, errE, trueTerrainDeg: terrain };
+  return { ...r.features, calLatKm: r.sigLatKm, calLonKm: r.sigLonKm, errN, errE, trueTerrainDeg: terrain, foregroundDeg: fg };
 }
 
-const cols = ["formalLatKm", "formalLonKm", "nUsed", "rmsArcmin", "fovDeg", "nh", "nv", "hSpan", "hoffSigDeg", "hoffDeg", "lowStarFrac", "camAlt", "lat", "timeSigmaSec", "horizonType", "calLatKm", "calLonKm", "trueTerrainDeg", "errN", "errE"];
+const cols = ["formalLatKm", "formalLonKm", "nUsed", "rmsArcmin", "fovDeg", "nh", "nv", "hSpan", "hoffSigDeg", "hoffDeg", "lowStarFrac", "roughDeg", "gravity", "gravityOnly", "camAlt", "lat", "timeSigmaSec", "horizonType", "calLatKm", "calLonKm", "trueTerrainDeg", "foregroundDeg", "errN", "errE"];
 fs.mkdirSync(path.dirname(OUT), { recursive: true });
 const rows = [cols.join(",")]; let made = 0, tried = 0; const t0 = Date.now();
 while (made < N) {
